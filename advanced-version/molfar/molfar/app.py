@@ -5,6 +5,7 @@ import hashlib
 import html
 import io
 import json
+import logging
 import os
 import re
 import time
@@ -16,7 +17,7 @@ from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from . import incidents as incmod
-from . import probes, routers, sysinfo, telegram, wgmgr
+from . import probes, routers, sysinfo, telegram, updater, wgmgr
 from .netmap import NetMapError
 from .wifi import WifiError
 from .auth import Auth
@@ -26,6 +27,7 @@ from .monitor import Monitor
 from . import netscan
 from .diag import Diag, make_router as diag_router
 
+log_upd = logging.getLogger("molfar.update")
 STATIC_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "static")
 
 db = DB(DB_PATH)
@@ -46,7 +48,10 @@ def err(code, msg_id, **kw):
 async def lifespan(_app):
     await monitor.start()
     await diag.start()
+    upd_task = asyncio.create_task(update_loop())
     yield
+    upd_task.cancel()
+    await asyncio.gather(upd_task, return_exceptions=True)
     await diag.shutdown()
     await monitor.shutdown()
 
@@ -238,6 +243,8 @@ async def save_settings(data: dict = Body(...)):
         raise err(400, "e_iface")
     if "wifi_iface" in out and not IFACE_RE.match(out["wifi_iface"]):
         raise err(400, "e_iface")
+    if "update_channel" in out and out["update_channel"] not in updater.CHANNELS:
+        raise err(400, "e_upd_channel")
     if "wifi_my_ssid" in out:
         out["wifi_my_ssid"] = ", ".join(x.strip() for x in out["wifi_my_ssid"].split(",") if x.strip())[:300]
     if any(k in out for k in ("wifi_air", "wifi_enabled", "wifi_scan_min")):
@@ -669,6 +676,141 @@ async def export_csv(kind: str, range: str = "month"):
             w.writerow({"time": datetime.fromtimestamp(r["ts"]).isoformat(sep=" "), **r})
     return Response(buf.getvalue(), media_type="text/csv",
                     headers={"Content-Disposition": f'attachment; filename="molfar-{kind}-{range}.csv"'})
+
+
+# ---------------- оновлення з GitHub ----------------
+UPDATE_CHECK_EVERY = 12 * 3600
+
+
+def _upd_err(e: "updater.UpdateError", code=502):
+    return HTTPException(code, _t(e.code, **e.kw))
+
+
+def _upd_notify(msg_id, **kw):
+    s = db.get_settings()
+    if s["alert_enabled"] and s["update_notify"]:
+        monitor.notify(_t(msg_id, name=html.escape(s["device_name"]), **kw))
+
+
+def _short(sha):
+    return (sha or "")[:7]
+
+
+async def _update_check(channel, auto=False):
+    try:
+        res = await asyncio.to_thread(updater.check, channel)
+    except updater.UpdateError as e:
+        db.set_state("update_check_error", {"code": e.code, "kw": {k: str(v) for k, v in e.kw.items()},
+                                            "ts": int(time.time()), "channel": channel})
+        if not auto:
+            raise _upd_err(e)
+        log_upd.warning("update check failed: %s %s", e.code, e.kw)
+        return None
+    db.set_state("update_check_error", None)
+    db.set_state("update_latest", res)
+    if res["available"] and res["sha"] != db.get_state("update_notified_sha"):
+        db.set_state("update_notified_sha", res["sha"])
+        db.log("info", _t("upd_available", v=res["version"], ref=res["ref"], sha=_short(res["sha"]),
+                          cur=updater.__version__))
+        _upd_notify("upd_tg_available", v=html.escape(res["version"]), ref=html.escape(res["ref"]),
+                    sha=_short(res["sha"]), cur=updater.__version__)
+    return res
+
+
+def _report_finished_job():
+    """Після перезапуску (новою версією або після відкату) — один запис у журнал і Telegram."""
+    st = updater.job_status(log_lines=0)
+    fin = st.get("finished_ts")
+    if not fin or fin == db.get_state("update_reported_ts") or st.get("state") not in ("done", "failed"):
+        return
+    db.set_state("update_reported_ts", fin)
+    kw = {"frm": st.get("from_version") or "?", "to": st.get("to_version") or "?",
+          "ref": st.get("ref") or "?", "sha": _short(st.get("sha"))}
+    if st["state"] == "done":
+        db.log("info", _t("upd_done", **kw))
+        _upd_notify("upd_tg_done", **{k: html.escape(v) for k, v in kw.items()})
+    else:
+        why = _t("upd_rolled_back" if st.get("rolled_back") else "upd_not_rolled_back")
+        db.log("warn", _t("upd_failed", err=st.get("error") or "?", why=why, **kw))
+        _upd_notify("upd_tg_failed", err=html.escape(str(st.get("error") or "?")), why=why,
+                    **{k: html.escape(v) for k, v in kw.items()})
+
+
+async def update_loop():
+    try:
+        await asyncio.to_thread(_report_finished_job)
+    except Exception:
+        log_upd.exception("update report")
+    await asyncio.sleep(120)                      # не заважати старту: пінг, мапа, провайдер
+    while True:
+        try:
+            s = db.get_settings()
+            last = db.get_state("update_latest") or {}
+            errd = db.get_state("update_check_error") or {}
+            last_ts = max(last.get("checked_at") or 0, errd.get("ts") or 0)
+            if s["update_auto_check"] and time.time() - last_ts > UPDATE_CHECK_EVERY:
+                await _update_check(s["update_channel"], auto=True)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log_upd.exception("update loop")
+        await asyncio.sleep(1800)
+
+
+@app.get("/api/update")
+async def update_info():
+    s = db.get_settings()
+    repo, subdir = updater.read_conf()
+    inst = updater.installed()
+    lat = db.get_state("update_latest")
+    if lat and ((lat.get("repo"), lat.get("subdir")) != (repo, subdir) or lat.get("channel") != s["update_channel"]):
+        lat = None                                # інший репозиторій чи канал — результат застарів
+    if lat:
+        lat = updater.refresh_available(lat, inst)
+    e = db.get_state("update_check_error")
+    return {"mode": updater.mode(), "repo": repo, "subdir": subdir, "installed": inst, "latest": lat,
+            "error": _t(e["code"], **e.get("kw", {})) if e else None, "error_ts": e["ts"] if e else None,
+            "job": await asyncio.to_thread(updater.job_status),
+            "channel": s["update_channel"], "auto_check": s["update_auto_check"], "notify": s["update_notify"]}
+
+
+@app.post("/api/update/check")
+async def update_check(data: dict = Body(default={})):
+    ch = data.get("channel")
+    if ch is not None:
+        if ch not in updater.CHANNELS:
+            raise err(400, "e_upd_channel")
+        db.set_settings({"update_channel": ch})
+    await _update_check(db.get_settings()["update_channel"])
+    return await update_info()
+
+
+@app.post("/api/update/apply")
+async def update_apply(data: dict = Body(default={})):
+    m = updater.mode()
+    if m != "native":
+        raise err(400, "e_upd_mode_" + m)
+    if (await asyncio.to_thread(updater.job_status, 0)).get("running"):
+        raise err(409, "e_upd_busy")
+    if monitor.series_running:
+        raise err(409, "e_upd_series")
+    s = db.get_settings()
+    lat = db.get_state("update_latest")
+    if not lat or lat.get("channel") != s["update_channel"] or time.time() - (lat.get("checked_at") or 0) > 3600:
+        lat = await _update_check(s["update_channel"])
+    lat = updater.refresh_available(lat, updater.installed())
+    want = str(data.get("sha") or "")
+    if want and want != lat["sha"]:
+        raise err(409, "e_upd_changed")
+    if not lat["available"] and not data.get("reinstall"):
+        raise err(400, "e_upd_none")
+    try:
+        await asyncio.to_thread(updater.start, lat["ref"], lat["sha"])
+    except updater.UpdateError as e:
+        raise _upd_err(e, 409 if e.code == "e_upd_busy" else 500)
+    db.log("info", _t("upd_started", v=lat["version"], ref=lat["ref"], sha=_short(lat["sha"]),
+                      cur=updater.__version__))
+    return await update_info()
 
 
 # ---------------- веб-інтерфейс ----------------

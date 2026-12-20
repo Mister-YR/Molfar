@@ -39,6 +39,8 @@ docker compose exec molfar sqlite3 /var/lib/molfar/molfar.db   # база
 docker compose exec molfar mtr 1.1.1.1             # діагностика: dig, mtr, traceroute, iperf3, tcpdump, nload…
 ```
 
+Чи вийшла нова версія, видно у веб-інтерфейсі: **Налаштування → Оновлення** (перевірка на GitHub раз на 12 год, сповіщення в Telegram). Кнопки встановлення в контейнері немає: образ оновлюється з хоста — `git pull` (або нові файли) і `docker compose up -d --build`.
+
 ## Вимоги до ВМ
 
 - **Мережа ВМ — «міст» (bridged), не NAT.** Мольфар працює в мережі хоста (`network_mode: host`),

@@ -9,6 +9,9 @@
 #   EXTRA_TOOLS=0            не ставити додаткові мережеві утиліти
 #   WIFI_SCAN=auto           Wi-Fi ефір (необов'язково): auto — лише якщо є Wi-Fi адаптер, 1 — завжди, 0 — не ставити
 #   IP_FORWARD=0             не вмикати пересилання IPv4 (за замовчуванням вмикається — доступ з VPN до LAN через Мольфар)
+#   UPDATE_REPO=Mister-YR/Molfar          звідки брати оновлення (Налаштування → Оновлення); лише при першому встановленні,
+#   UPDATE_SUBDIR=advanced-version/molfar  далі — у /etc/molfar-update.conf
+# Оновлення з веб-інтерфейсу запускає цей самий скрипт (через помічник molfar-update) з тими ж параметрами.
 set -euo pipefail
 
 APP_DIR=/opt/molfar
@@ -236,6 +239,28 @@ rm -rf "$APP_DIR/molfar" "$APP_DIR/static"
 cp -r "$SRC_DIR/molfar" "$SRC_DIR/static" "$SRC_DIR/requirements.txt" "$APP_DIR/"
 find "$APP_DIR" -name '__pycache__' -prune -exec rm -rf {} +
 
+# Звідки цей код: коміт GitHub (оновлення з веб-інтерфейсу передає MOLFAR_BUILD_*), git-клон або «вручну».
+# За цим Мольфар порівнює себе з репозиторієм у «Налаштування → Оновлення».
+BUILD_SHA="${MOLFAR_BUILD_SHA:-}"; BUILD_REF="${MOLFAR_BUILD_REF:-}"; BUILD_SOURCE="${MOLFAR_BUILD_SOURCE:-manual}"
+if [ -z "$BUILD_SHA" ] && command -v git >/dev/null && git -c safe.directory='*' -C "$SRC_DIR" rev-parse HEAD >/dev/null 2>&1; then
+  BUILD_SHA=$(git -c safe.directory='*' -C "$SRC_DIR" rev-parse HEAD)
+  BUILD_REF=$(git -c safe.directory='*' -C "$SRC_DIR" rev-parse --abbrev-ref HEAD)
+  BUILD_SOURCE=git
+fi
+BUILD_SHA="$BUILD_SHA" BUILD_REF="$BUILD_REF" BUILD_SOURCE="$BUILD_SOURCE" python3 - "$APP_DIR" <<'PY'
+import json, os, re, sys, time
+app = sys.argv[1]
+ver = re.search(r"__version__\s*=\s*[\"']([^\"']+)", open(os.path.join(app, "molfar", "__init__.py")).read())
+sha = os.environ.get("BUILD_SHA", "")
+json.dump({"version": ver.group(1) if ver else None,
+           "sha": sha if re.fullmatch(r"[0-9a-f]{40}", sha) else None,
+           "ref": os.environ.get("BUILD_REF") or None, "source": os.environ.get("BUILD_SOURCE") or "manual",
+           "ts": int(time.time())}, open(os.path.join(app, "BUILD.json"), "w"))
+print("    версія", ver.group(1) if ver else "?",
+      f"({os.environ.get('BUILD_REF') or ''}@{sha[:7]})" if sha else f"({os.environ.get('BUILD_SOURCE') or 'manual'})")
+PY
+chmod 644 "$APP_DIR/BUILD.json"
+
 echo "==> Python venv"
 [ -x "$APP_DIR/venv/bin/python" ] || python3 -m venv "$APP_DIR/venv"
 "$APP_DIR/venv/bin/pip" install -q --upgrade pip
@@ -292,10 +317,32 @@ else
   rm -f /usr/local/sbin/molfar-wifi   # вимкнено або немає адаптера — помічник не потрібен
   WIFI_SUDO=""
 fi
+echo "==> Помічник оновлень /usr/local/sbin/molfar-update"
+install -o root -g root -m 755 "$SRC_DIR/deploy/molfar-update" /usr/local/sbin/molfar-update
+install -d -o root -g "$SVC_USER" -m 750 /var/lib/molfar-update
+if [ ! -f /etc/molfar-update.conf ]; then
+  cat >/etc/molfar-update.conf <<EOF2
+# Мольфар: звідки брати оновлення (Налаштування → Оновлення). Змінювати лише тут, від root.
+REPO=${UPDATE_REPO:-Mister-YR/Molfar}
+SUBDIR=${UPDATE_SUBDIR:-advanced-version/molfar}
+EOF2
+fi
+chmod 644 /etc/molfar-update.conf
+# параметри цього встановлення — оновлення з веб-інтерфейсу повторить їх
+cat >/etc/molfar-install.conf <<EOF2
+# Мольфар: з якими параметрами запускали install.sh (для оновлень з веб-інтерфейсу)
+EXTRA_TOOLS=$EXTRA_TOOLS
+WIFI_SCAN=$WIFI_SCAN
+IP_FORWARD=$IP_FORWARD
+EOF2
+chmod 644 /etc/molfar-install.conf
+
 cat >/etc/sudoers.d/molfar <<EOF2
 # Мольфар: читання статусу та керування профілями WireGuard (лише через перевірений помічник)
 $SVC_USER ALL=(root) NOPASSWD: $WG_BIN show all dump
 $SVC_USER ALL=(root) NOPASSWD: /usr/local/sbin/molfar-wg
+# Оновлення з GitHub: лише поставити в чергу (репозиторій задано в /etc/molfar-update.conf)
+$SVC_USER ALL=(root) NOPASSWD: /usr/local/sbin/molfar-update start *
 $WIFI_SUDO
 EOF2
 chmod 440 /etc/sudoers.d/molfar
@@ -361,6 +408,11 @@ if [ -d /sys/module/wireguard ]; then ok "модуль wireguard" "завант�
 if speedtest --version 2>/dev/null | grep -q Ookla; then ok "speedtest (Ookla)" "$(command -v speedtest)"
 else bad "speedtest (Ookla)" "буде запасний speedtest-cli"; fi
 sudo -u "$SVC_USER" sudo -n /usr/local/sbin/molfar-wg list >/dev/null 2>&1 && ok "керування WireGuard" "molfar-wg через sudo" || bad "керування WireGuard" "sudo -n molfar-wg не працює"
+if sudo -u "$SVC_USER" sudo -n -l /usr/local/sbin/molfar-update start main >/dev/null 2>&1 && command -v systemd-run >/dev/null; then
+  ok "оновлення з GitHub" "$(sed -n 's/^REPO=//p' /etc/molfar-update.conf)"
+else
+  bad "оновлення з GitHub" "sudo-правило або systemd-run недоступні"
+fi
 skip() { printf '    \033[90m–\033[0m %-22s %s\n' "$1" "$2"; }
 if [ "$WIFI_ON" != 1 ]; then
   skip "Wi-Fi ефір" "не встановлено ($WIFI_WHY) — необовʼязково"

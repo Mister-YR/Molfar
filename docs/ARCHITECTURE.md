@@ -237,8 +237,9 @@ The Orange Pi Zero 3 has no clock battery, so after a reboot the service waits u
 ## Security
 
 - **Login:** HTTP Basic Auth on every request, login `admin`, default password `Molfar`. A changed password is stored as a PBKDF2-SHA256 hash.
-- **Privileges:** the service runs as the `molfar` user with `CAP_NET_RAW`. Root actions are possible only through `sudo -n` and the rule in `/etc/sudoers.d/molfar`: `wg show all dump`, `molfar-wg`, `molfar-wifi`.
+- **Privileges:** the service runs as the `molfar` user with `CAP_NET_RAW`. Root actions are possible only through `sudo -n` and the rule in `/etc/sudoers.d/molfar`: `wg show all dump`, `molfar-wg`, `molfar-wifi`, `molfar-update start` (advanced version).
 - **Helpers:** `molfar-wg` validates its own arguments and forbids `PostUp` and similar keys. A profile change rolls back after 60 s without confirmation, so access is not lost.
+- **Updates from GitHub:** `molfar-update start` only queues a separate systemd unit. The repository is set in `/etc/molfar-update.conf` (root); the archive is extracted without symlinks or `..` paths, `/opt/molfar` is backed up before `install.sh`, and the code is restored if the service does not answer after the update.
 - **Commands:** utilities are launched with an argument list and no shell, and addresses are validated with regular expressions.
 
 ### Points to consider

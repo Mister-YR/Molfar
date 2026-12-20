@@ -1,0 +1,422 @@
+#!/usr/bin/python3 -I
+"""molfar-update — привілейований помічник Мольфара для оновлення з GitHub.
+
+Веб-сервіс запускає його через `sudo -n` (див. /etc/sudoers.d/molfar), лише так:
+
+  molfar-update start REF [SHA]   поставити оновлення в чергу і одразу повернутись
+
+Сама робота йде в окремому юніті systemd (`systemd-run --unit=molfar-update`), а не в процесі
+сервісу: install.sh перезапускає molfar, і разом із ним загинув би будь-який дочірній процес.
+До того ж сервіс працює з ProtectSystem=full (/etc лише для читання), а install.sh пише в /etc.
+
+  molfar-update run REF [SHA]     (лише з юніта systemd, не через sudo)
+    1. завантажує архів https://codeload.github.com/<REPO>/tar.gz/<REF>;
+    2. розпаковує тільки <SUBDIR>/ (без символьних посилань і шляхів «..»);
+    3. робить копію /opt/molfar/{molfar,static,requirements.txt,BUILD.json};
+    4. запускає install.sh нової версії з тими самими параметрами, що й при встановленні;
+    5. перевіряє, що сервіс працює і відповідає по HTTP;
+    6. якщо ні — повертає копію і перезапускає molfar (відкат).
+
+Репозиторій і папка задаються лише в /etc/molfar-update.conf (root), не з веб-інтерфейсу.
+Стан — /var/lib/molfar-update/status.json, журнал — /var/lib/molfar-update/update.log
+(каталог root:molfar 750: сервіс читає, але не може нічого підмінити).
+"""
+import fcntl
+import grp
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import time
+import urllib.error
+import urllib.request
+
+os.environ["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+CONF = "/etc/molfar-update.conf"
+INSTALL_CONF = "/etc/molfar-install.conf"
+ENV_FILE = "/etc/molfar.env"
+APP_DIR = "/opt/molfar"
+STATE_DIR = "/var/lib/molfar-update"
+STATUS = os.path.join(STATE_DIR, "status.json")
+LOG = os.path.join(STATE_DIR, "update.log")
+LOCK = os.path.join(STATE_DIR, "lock")
+WORK = os.path.join(STATE_DIR, "work")
+UNIT = "molfar-update"
+SELF = "/usr/local/sbin/molfar-update"
+SVC_GROUP = "molfar"
+
+DEFAULT_REPO = "Mister-YR/Molfar"
+DEFAULT_SUBDIR = "advanced-version/molfar"
+REPO_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Za-z0-9._-]{1,100}$")
+SUBDIR_RE = re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+){0,5}$")
+# гілка або тег: без «..», без «-» на початку (щоб не стало опцією), без «/» на краях
+REF_RE = re.compile(r"^(?![-/])(?!.*\.\.)(?!.*//)[A-Za-z0-9._/-]{1,100}(?<!/)$")
+SHA_RE = re.compile(r"^[0-9a-f]{7,40}$")
+INSTALL_KEYS = ("EXTRA_TOOLS", "WIFI_SCAN", "IP_FORWARD")
+MAX_ARCHIVE = 300 * 1024 * 1024
+MAX_UNPACKED = 200 * 1024 * 1024
+INSTALL_TIMEOUT = 45 * 60
+UA = {"User-Agent": "molfar-update"}
+
+
+class Fail(Exception):
+    def __init__(self, err_code, **kw):
+        super().__init__(err_code)
+        self.code, self.kw = err_code, kw
+
+
+def out(obj, code=0):
+    print(json.dumps(obj, ensure_ascii=False))
+    sys.exit(code)
+
+
+# ---------- конфіг ----------
+def read_kv(path, keys):
+    res = {}
+    try:
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                k, v = k.strip(), v.strip().strip('"').strip("'")
+                if k in keys:
+                    res[k] = v
+    except OSError:
+        pass
+    return res
+
+
+def read_conf():
+    c = read_kv(CONF, ("REPO", "SUBDIR"))
+    repo = c.get("REPO") or DEFAULT_REPO
+    subdir = (c.get("SUBDIR") or DEFAULT_SUBDIR).strip("/")
+    if not REPO_RE.match(repo) or not SUBDIR_RE.match(subdir) or ".." in subdir.split("/"):
+        raise Fail("bad_conf")
+    return repo, subdir
+
+
+def install_opts():
+    """Параметри install.sh, з якими Мольфар ставили (щоб оновлення не змінило вибір користувача)."""
+    o = read_kv(INSTALL_CONF, INSTALL_KEYS)
+    # встановлення до появи /etc/molfar-install.conf — відновлюємо вибір за слідами в системі
+    o.setdefault("IP_FORWARD", "1" if os.path.exists("/etc/sysctl.d/99-zz-molfar-forward.conf") else "0")
+    o.setdefault("WIFI_SCAN", "1" if os.path.exists("/usr/local/sbin/molfar-wifi") else "0")
+    o.setdefault("EXTRA_TOOLS", "1")
+    return {k: v for k, v in o.items() if re.match(r"^[A-Za-z0-9]{1,8}$", v)}
+
+
+# ---------- стан ----------
+def ensure_state_dir():
+    try:
+        gid = grp.getgrnam(SVC_GROUP).gr_gid
+    except KeyError:
+        gid = 0
+    os.makedirs(STATE_DIR, exist_ok=True)
+    st = os.lstat(STATE_DIR)
+    if not os.path.isdir(STATE_DIR) or os.path.islink(STATE_DIR) or st.st_uid != 0:
+        raise Fail("bad_state_dir")
+    os.chown(STATE_DIR, 0, gid)
+    os.chmod(STATE_DIR, 0o750)
+    return gid
+
+
+def read_status():
+    try:
+        with open(STATUS, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def write_status(st, gid=0):
+    st["updated_ts"] = int(time.time())
+    tmp = STATUS + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o640)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(st, f, ensure_ascii=False)
+    os.chown(tmp, 0, gid)
+    os.replace(tmp, STATUS)
+
+
+def unit_active():
+    r = subprocess.run(["systemctl", "is-active", "--quiet", UNIT + ".service"], capture_output=True)
+    return r.returncode == 0
+
+
+def app_version(root):
+    try:
+        with open(os.path.join(root, "molfar", "__init__.py"), encoding="utf-8") as f:
+            m = re.search(r"__version__\s*=\s*[\"']([^\"']{1,40})[\"']", f.read())
+            return m.group(1) if m else None
+    except OSError:
+        return None
+
+
+# ---------- start: з веб-сервісу через sudo ----------
+def cmd_start(ref, sha):
+    if not REF_RE.match(ref) or (sha and not SHA_RE.match(sha)):
+        raise Fail("bad_ref")
+    read_conf()
+    gid = ensure_state_dir()
+    with open(LOCK, "a") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        prev = read_status()
+        stale = time.time() - prev.get("updated_ts", 0) > INSTALL_TIMEOUT
+        if unit_active() or (prev.get("state") in ("queued", "downloading", "installing", "checking") and not stale):
+            raise Fail("busy")
+        write_status({"state": "queued", "ref": ref, "sha": sha or None, "from_version": app_version(APP_DIR),
+                      "to_version": None, "started_ts": int(time.time()), "finished_ts": None,
+                      "error": None, "rolled_back": False}, gid)
+        subprocess.run(["systemctl", "reset-failed", UNIT + ".service"], capture_output=True)
+        args = ["systemd-run", "--unit=" + UNIT, "--collect", "--quiet",
+                "--description=Molfar update", "--property=TimeoutStopSec=60",
+                SELF, "run", ref] + ([sha] if sha else [])
+        r = subprocess.run(args, capture_output=True, text=True, timeout=30)
+        if r.returncode != 0:
+            write_status({**read_status(), "state": "failed", "error": "systemd-run: " + r.stderr.strip()[:300],
+                          "finished_ts": int(time.time())}, gid)
+            raise Fail("spawn_failed", err=r.stderr.strip()[:300])
+    out({"ok": True, "ref": ref})
+
+
+# ---------- run: у юніті systemd ----------
+class Job:
+    def __init__(self, ref, sha):
+        self.ref, self.sha = ref, sha
+        self.gid = ensure_state_dir()
+        self.st = read_status()
+        self.st.update(state="downloading", ref=ref, sha=sha or self.st.get("sha"), error=None,
+                       rolled_back=False, finished_ts=None)
+        self.st.setdefault("started_ts", int(time.time()))
+        self.st.setdefault("from_version", app_version(APP_DIR))
+        fd = os.open(LOG, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o640)
+        os.fchown(fd, 0, self.gid)
+        self.log = os.fdopen(fd, "a", encoding="utf-8", buffering=1)
+
+    def say(self, msg):
+        self.log.write(f"[{time.strftime('%H:%M:%S')}] {msg}\n")
+
+    def set(self, **kw):
+        self.st.update(kw)
+        write_status(self.st, self.gid)
+
+
+def download(job, repo, url, path):
+    job.say(f"==> Завантаження {url}")
+    req = urllib.request.Request(url, headers=UA)
+    total = 0
+    with urllib.request.urlopen(req, timeout=60) as r, open(path, "wb") as f:
+        while True:
+            chunk = r.read(1 << 16)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_ARCHIVE:
+                raise Fail("too_big")
+            f.write(chunk)
+    job.say(f"    {total / 1048576:.1f} МБ")
+
+
+def extract(job, archive, subdir, dest):
+    """Розпаковує лише <top>/<subdir>/… у dest. Повертає SHA коміту з pax-заголовка архіву GitHub."""
+    job.say(f"==> Розпакування {subdir}/")
+    size = 0
+    with tarfile.open(archive, "r:gz") as tf:
+        sha = (tf.pax_headers or {}).get("comment", "")
+        for m in tf:
+            parts = m.name.split("/")
+            if len(parts) < 2:
+                continue
+            rel = parts[1:]
+            want = subdir.split("/")
+            if rel[:len(want)] != want:
+                continue
+            rel = rel[len(want):]
+            if not rel or rel == [""]:
+                continue
+            if any(p in ("", ".", "..") for p in rel[:-1]) or rel[-1] in (".", ".."):
+                raise Fail("bad_archive", name=m.name)
+            target = os.path.join(dest, *[p for p in rel if p])
+            if m.isdir():
+                os.makedirs(target, exist_ok=True)
+            elif m.isfile():
+                size += m.size
+                if size > MAX_UNPACKED:
+                    raise Fail("too_big")
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                src = tf.extractfile(m)
+                fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW,
+                             0o755 if m.mode & 0o111 else 0o644)
+                with os.fdopen(fd, "wb") as f:
+                    shutil.copyfileobj(src, f)
+            # символьні й жорсткі посилання, пристрої — пропускаємо
+    for need in ("install.sh", "molfar/__init__.py", "molfar/app.py", "static/index.html"):
+        if not os.path.isfile(os.path.join(dest, need)):
+            raise Fail("not_molfar", missing=need)
+    return sha if SHA_RE.match(sha or "") else None
+
+
+BACKUP_ITEMS = ("molfar", "static", "requirements.txt", "BUILD.json")
+
+
+def backup(job, dest):
+    job.say(f"==> Резервна копія {APP_DIR} → {dest}")
+    os.makedirs(dest, exist_ok=True)
+    for name in BACKUP_ITEMS:
+        src = os.path.join(APP_DIR, name)
+        if os.path.isdir(src):
+            shutil.copytree(src, os.path.join(dest, name), symlinks=True,
+                            ignore=shutil.ignore_patterns("__pycache__"))
+        elif os.path.isfile(src):
+            shutil.copy2(src, os.path.join(dest, name))
+
+
+def restore(job, src):
+    job.say(f"==> Відкат: повертаю {src} → {APP_DIR}")
+    for name in BACKUP_ITEMS:
+        cur, old = os.path.join(APP_DIR, name), os.path.join(src, name)
+        if os.path.isdir(cur) and not os.path.islink(cur):
+            shutil.rmtree(cur)
+        elif os.path.lexists(cur):
+            os.unlink(cur)
+        if os.path.isdir(old):
+            shutil.copytree(old, cur, symlinks=True)
+        elif os.path.isfile(old):
+            shutil.copy2(old, cur)
+    venv_pip = os.path.join(APP_DIR, "venv", "bin", "pip")
+    if os.path.exists(os.path.join(APP_DIR, "requirements.txt")) and os.access(venv_pip, os.X_OK):
+        subprocess.run([venv_pip, "install", "-q", "-r", os.path.join(APP_DIR, "requirements.txt")],
+                       stdout=job.log, stderr=subprocess.STDOUT, timeout=900)
+    subprocess.run(["systemctl", "restart", "molfar"], stdout=job.log, stderr=subprocess.STDOUT, timeout=120)
+
+
+def svc_prop(prop):
+    r = subprocess.run(["systemctl", "show", "-p", prop, "--value", "molfar"], capture_output=True, text=True)
+    return r.stdout.strip()
+
+
+def http_up(port):
+    try:
+        urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}/", headers=UA), timeout=5)
+        return True
+    except urllib.error.HTTPError as e:
+        return e.code in (401, 403)     # відповідає — значить працює (Basic Auth)
+    except Exception:
+        return False
+
+
+def healthy(job):
+    """Сервіс активний, не перезапускається по колу і відповідає по HTTP."""
+    job.say("==> Перевірка: сервіс molfar")
+    port = read_kv(ENV_FILE, ("MOLFAR_PORT",)).get("MOLFAR_PORT", "8080")
+    port = port if port.isdigit() else "8080"
+    deadline = time.time() + 90
+    while time.time() < deadline:
+        if svc_prop("ActiveState") == "active" and http_up(port):
+            break
+        time.sleep(2)
+    else:
+        job.say("    сервіс не піднявся за 90 с")
+        return False
+    restarts = svc_prop("NRestarts")
+    time.sleep(15)
+    ok = svc_prop("ActiveState") == "active" and svc_prop("NRestarts") == restarts and http_up(port)
+    job.say("    працює" if ok else "    сервіс падає після запуску")
+    return ok
+
+
+def cmd_run(ref, sha):
+    if os.environ.get("SUDO_USER") or not os.environ.get("INVOCATION_ID"):
+        raise Fail("run_only_from_systemd")
+    if not REF_RE.match(ref) or (sha and not SHA_RE.match(sha)):
+        raise Fail("bad_ref")
+    repo, subdir = read_conf()
+    job = Job(ref, sha)
+    lk = open(LOCK, "a")
+    for _ in range(60):        # «start» ще може тримати замок, поки systemd-run повертається
+        try:
+            fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except BlockingIOError:
+            time.sleep(1)
+    else:
+        job.set(state="failed", error="busy", finished_ts=int(time.time()))
+        raise Fail("busy")
+    job.set()
+    shutil.rmtree(WORK, ignore_errors=True)
+    os.makedirs(WORK, mode=0o700)
+    src, bak, archive = os.path.join(WORK, "src"), os.path.join(WORK, "backup"), os.path.join(WORK, "src.tar.gz")
+    backed_up = False
+    try:
+        job.say(f"Мольфар: оновлення з github.com/{repo} ({subdir}), ref {ref}")
+        download(job, repo, f"https://codeload.github.com/{repo}/tar.gz/{ref}", archive)
+        got_sha = extract(job, archive, subdir, src)
+        if sha and got_sha and not got_sha.startswith(sha):
+            # між перевіркою і завантаженням у гілку прийшов новий коміт — ставимо свіжіший, але пишемо це
+            job.say(f"    увага: очікувався коміт {sha[:7]}, у архіві {got_sha[:7]}")
+        sha = got_sha or sha
+        new_ver = app_version(src)
+        job.set(state="installing", sha=sha, to_version=new_ver)
+        job.say(f"    версія {new_ver}, коміт {(sha or '?')[:7]}")
+        backup(job, bak)
+        backed_up = True
+        env = {"PATH": os.environ["PATH"], "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8", "HOME": "/root",
+               "DEBIAN_FRONTEND": "noninteractive", "TIMEZONE": "keep",
+               "MOLFAR_BUILD_REF": ref, "MOLFAR_BUILD_SHA": sha or "", "MOLFAR_BUILD_SOURCE": f"github:{repo}",
+               **install_opts()}
+        job.say("==> install.sh (" + " ".join(f"{k}={env[k]}" for k in INSTALL_KEYS if k in env) + ")")
+        r = subprocess.run(["bash", os.path.join(src, "install.sh")], cwd=src, env=env,
+                           stdin=subprocess.DEVNULL, stdout=job.log, stderr=subprocess.STDOUT,
+                           timeout=INSTALL_TIMEOUT)
+        if r.returncode != 0:
+            raise Fail("install_failed", rc=r.returncode)
+        job.set(state="checking")
+        if not healthy(job):
+            raise Fail("unhealthy")
+        job.say(f"==> Готово: {job.st.get('from_version')} → {new_ver}")
+        job.set(state="done", finished_ts=int(time.time()))
+    except Exception as e:
+        code = e.code if isinstance(e, Fail) else type(e).__name__
+        detail = {**getattr(e, "kw", {})} if isinstance(e, Fail) else {"err": str(e)[:300]}
+        job.say(f"!! Помилка: {code} {detail}")
+        rolled = False
+        if backed_up:
+            try:
+                restore(job, bak)
+                rolled = True
+            except Exception as re_err:
+                job.say(f"!! Відкат не вдався: {re_err}")
+        job.set(state="failed", failed_step=job.st.get("state"), error=code, error_detail=detail, rolled_back=rolled, finished_ts=int(time.time()))
+        sys.exit(1)
+    finally:
+        shutil.rmtree(src, ignore_errors=True)
+        try:
+            os.unlink(archive)
+        except OSError:
+            pass
+        job.log.close()
+
+
+def main(argv):
+    if os.geteuid() != 0:
+        out({"ok": False, "code": "not_root"}, 1)
+    if len(argv) < 2 or argv[0] not in ("start", "run") or len(argv) > 3:
+        out({"ok": False, "code": "usage", "usage": "molfar-update start REF [SHA]"}, 2)
+    cmd, ref, sha = argv[0], argv[1], (argv[2] if len(argv) > 2 else "")
+    try:
+        if cmd == "start":
+            cmd_start(ref, sha)
+        else:
+            cmd_run(ref, sha)
+    except Fail as e:
+        out({"ok": False, "code": e.code, **e.kw}, 1)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

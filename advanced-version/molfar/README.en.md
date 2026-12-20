@@ -52,6 +52,20 @@ Variables: `TIMEZONE=Europe/Warsaw` (or `keep`), `PORT=8081`, `EXTRA_TOOLS=0` (s
 | Password changed in the web UI | stored in the database as a PBKDF2 hash (never in plain text) |
 | Logs | `journalctl -u molfar -f` |
 
+## Updates from GitHub
+
+**Settings → Updates** shows the installed version and what is in the repository; the “Update to …” button installs the new version without SSH.
+
+- **Source.** The repository and folder live in `/etc/molfar-update.conf` (default `Mister-YR/Molfar`, `advanced-version/molfar`). They can be changed only there, as root; the web interface cannot change the source. Another repository at install time: `sudo UPDATE_REPO=user/repo ./install.sh`.
+- **Channels.** *Stable* — the latest GitHub release or the newest `vX.Y.Z` tag; until there are any, the latest commit of the default branch is used (the interface says so). *main* — every new commit. The main channel lists the commits; commits that do not touch Molfar's folder (docs only) do not count as an update.
+- **How it installs.** The helper `/usr/local/sbin/molfar-update` (via sudo, `start` only) launches a separate systemd unit `molfar-update`. It downloads the archive from `codeload.github.com`, extracts only Molfar's folder (no symlinks), backs up `/opt/molfar` and runs the new version's `install.sh` with the same options used at install (`/etc/molfar-install.conf`, `TIMEZONE=keep`). Data, password and settings are kept.
+- **Rollback.** If `install.sh` fails, or the service does not answer or keeps restarting afterwards, the code is restored from the backup and Molfar restarts on the previous version. Progress and the install log are shown in the card; the result goes to the Log and to Telegram (if enabled).
+- **Checks** run every 12 h (can be turned off) and with “Check now”. The GitHub API allows 60 unauthenticated requests per hour per IP; a check uses 3–5.
+- Updates do not start during a speedtest series. The installed version and commit are stored in `/opt/molfar/BUILD.json`; when installed from a `git clone`, the commit is taken from git.
+- **Docker:** no button in the container (check only) — update from the host: `git pull && docker compose up -d --build`.
+
+Manual check: `sudo -u molfar sudo -n -l /usr/local/sbin/molfar-update start main` (sudo rule present); state and log — `/var/lib/molfar-update/status.json`, `update.log`, `journalctl -u molfar-update`.
+
 ## Remote access over WireGuard
 
 The service listens on `0.0.0.0:8080`, so it is reachable from any network your WireGuard routes (10.10.105.x, 10.10.106.x …).
@@ -232,6 +246,9 @@ Everything the web UI does is available over HTTP (Basic Auth):
 | GET | `/api/wifi` | Wi-Fi air: last scan, networks, channel scores, recommendations |
 | POST | `/api/wifi/scan` | scan the air now (5–10 s) |
 | GET | `/api/wifi/history?range=day\|week\|month` | channel scores over time (waterfall) and the best channel for the period |
+| GET | `/api/update` | installed version, last check, update state and log |
+| POST | `/api/update/check` | check GitHub now; optionally `{"channel":"stable"\|"main"}` |
+| POST | `/api/update/apply` | `{"sha":"<commit from the check>"}`, `"reinstall":true` — reinstall the same version |
 
 ## Tips
 
@@ -253,6 +270,7 @@ molfar/
 │   ├── molfar.service      systemd unit
 │   ├── molfar-wg           root helper for WireGuard profiles (via sudo)
 │   ├── molfar-wifi         root helper: Wi-Fi scanning only (via sudo)
+│   ├── molfar-update       root helper: updates from GitHub with rollback (via sudo + systemd-run)
 │   └── wg0.conf.example    WireGuard client example
 ├── molfar/
 │   ├── app.py              HTTP API
@@ -265,6 +283,7 @@ molfar/
 │   ├── netmap.py           network map: devices, rules, log
 │   ├── netscan.py          arp-scan / ping + ARP, vendor by MAC
 │   ├── wifi.py             Wi-Fi air: iw parsing, spectrum model, channel scores
+│   ├── updater.py          updates: version check on GitHub, runs molfar-update
 │   ├── probes.py           ping / speedtest
 │   ├── diag.py             Diagnostics: ping, traceroute, nslookup, telnet, iperf3 (client and server)
 │   ├── db.py               SQLite, default settings

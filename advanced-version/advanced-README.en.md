@@ -38,7 +38,7 @@ The script prepares the system itself:
 5. **IPv4 forwarding** — `net.ipv4.ip_forward=1`, persistently: `/etc/sysctl.d/99-zz-molfar-forward.conf` (on every boot) and the `molfar.service.d/ip-forward.conf` drop-in (on every Molfar start). Needed to reach other LAN hosts through Molfar from the VPN (plus a return route on the LAN router: `<VPN network> → Molfar's IP`; do not put Molfar's own LAN into its `AllowedIPs`).
 6. Ookla Speedtest CLI, the `molfar` user, the systemd service, sudo rules — and a ✓/✗ check table at the end.
 
-Variables: `TIMEZONE=Europe/Warsaw` (or `keep`), `PORT=8081`, `EXTRA_TOOLS=0` (skip tools), `IP_FORWARD=0` (do not enable IPv4 forwarding), `MOLFAR_PASSWORD=…`, e.g. `sudo TIMEZONE=keep EXTRA_TOOLS=0 ./install.sh`.
+Variables: `TIMEZONE=Europe/Warsaw` (or `keep`), `PORT=8081`, `EXTRA_TOOLS=0` (skip tools), `WIFI_SCAN=auto|1|0` (Wi-Fi air: only if an adapter exists / always / skip), `IP_FORWARD=0` (do not enable IPv4 forwarding), `MOLFAR_PASSWORD=…`, e.g. `sudo TIMEZONE=keep EXTRA_TOOLS=0 ./install.sh`.
 
 **Default web login: `admin` / `Molfar`.** While the default password is in use, the UI shows a warning. Change it in **Settings → Web UI password**, or set it at install time: `sudo MOLFAR_PASSWORD=MyPassword ./install.sh`. Re-running `install.sh` updates the code; data is kept.
 
@@ -51,6 +51,20 @@ Variables: `TIMEZONE=Europe/Warsaw` (or `keep`), `PORT=8081`, `EXTRA_TOOLS=0` (s
 | Username, default password, port | `/etc/molfar.env` (after editing: `sudo systemctl restart molfar`) |
 | Password changed in the web UI | stored in the database as a PBKDF2 hash (never in plain text) |
 | Logs | `journalctl -u molfar -f` |
+
+## Updates from GitHub
+
+**Settings → Updates** shows the installed version and what is in the repository; the “Update to …” button installs the new version without SSH.
+
+- **Source.** The repository and folder live in `/etc/molfar-update.conf` (default `Mister-YR/Molfar`, `advanced-version/molfar`). They can be changed only there, as root; the web interface cannot change the source. Another repository at install time: `sudo UPDATE_REPO=user/repo ./install.sh`.
+- **Channels.** *Stable* — the latest GitHub release or the newest `vX.Y.Z` tag; until there are any, the latest commit of the default branch is used (the interface says so). *main* — every new commit. The main channel lists the commits; commits that do not touch Molfar's folder (docs only) do not count as an update.
+- **How it installs.** The helper `/usr/local/sbin/molfar-update` (via sudo, `start` only) launches a separate systemd unit `molfar-update`. It downloads the archive from `codeload.github.com`, extracts only Molfar's folder (no symlinks), backs up `/opt/molfar` and runs the new version's `install.sh` with the same options used at install (`/etc/molfar-install.conf`, `TIMEZONE=keep`). Data, password and settings are kept.
+- **Rollback.** If `install.sh` fails, or the service does not answer or keeps restarting afterwards, the code is restored from the backup and Molfar restarts on the previous version. Progress and the install log are shown in the card; the result goes to the Log and to Telegram (if enabled).
+- **Checks** run every 12 h (can be turned off) and with “Check now”. The GitHub API allows 60 unauthenticated requests per hour per IP; a check uses 3–5.
+- Updates do not start during a speedtest series. The installed version and commit are stored in `/opt/molfar/BUILD.json`; when installed from a `git clone`, the commit is taken from git.
+- **Docker:** no button in the container (check only) — update from the host: `git pull && docker compose up -d --build`.
+
+Manual check: `sudo -u molfar sudo -n -l /usr/local/sbin/molfar-update start main` (sudo rule present); state and log — `/var/lib/molfar-update/status.json`, `update.log`, `journalctl -u molfar-update`.
 
 ## Remote access over WireGuard
 
@@ -104,6 +118,29 @@ The **Network map** tab draws your local network as a tree: the ISP on the left 
 - **Switches and access points** are not seen as separate nodes (an unmanaged switch has no IP, an access point looks like any device). Add them, or change a found device's type to *Access point*, then drag their clients onto them.
 
 Settings: **Settings → Network map** (interval, offline after, remove after, log retention, interface) and **Telegram → Alert about a new device on the network**. The first scan after installation sends no alerts, otherwise every device would be "new".
+
+## Wi-Fi air
+
+The **Wi-Fi air** tab helps you pick a channel for your router: it scans nearby networks with the Orange Pi's built-in Wi-Fi (`wlan0`) and shows where the air is clean and where it is noisy.
+
+**This feature is optional.** On a system without a Wi-Fi adapter installation runs as usual: `iw` and the helper are not installed, there is no tab and no Overview card, and the `install.sh` summary shows a grey "not installed" line rather than an error. Control it with the `WIFI_SCAN` variable at install time (`auto` — default, only if an adapter exists; `1` — always, e.g. for a USB adapter you will plug in later; `0` — skip and remove the helper) and with the **Settings → Wi-Fi air → Enable Wi-Fi air** switch. If `iw` fails to install, the rest of Molfar still works.
+
+- **Recommendation** — for 2.4 GHz the best of the non-overlapping channels 1/6/11 (with a hint if 12–13 are much cleaner: some US devices cannot see them). For 5 GHz the best 80 MHz block and the primary channel inside it; DFS channels (52–144) are marked, and if the best block is DFS, the best non-DFS option is shown too. Mark your network with "mark mine" in the table (or in Settings): it is not counted as interference, and Molfar tells you whether moving from the current channel is worth it and how much the score improves.
+- **DFS / no DFS** — for 5 GHz the channel groups are labelled under the channel strip: **no DFS** — 36–48 and 149–165 (the router starts on them immediately), **DFS** — 52–144 (before starting the router listens for radar for ~1 min, up to 10 min on 120–128 in the EU, and may move to another channel on its own if it hears one). The DFS zone is hatched on the spectrum and labelled on the waterfall; the recommendation, block ranking and network table carry a "DFS" or "no DFS" badge. Which channels are DFS comes from the adapter's own flags (`radar detection` in `iw phy`), or from the standard if those are missing.
+- **Spectrum** — each network is a "hump" as wide as its channel (20/40/80/160 MHz) and as tall as its signal; your network is blue, the recommended channel has a green frame. Below the spectrum is a strip with each channel's 0–100 score (green clean, amber moderate, red noisy). Hover a hump or a cell for details.
+- **Waterfall** — each channel's score over time (day / week / month): the redder, the noisier. Enable "Scan the air on a schedule": the air in the evening is very different from daytime, and the "over the day" recommendation is more reliable than one snapshot.
+- **How the score works.** An ordinary Wi-Fi chip does not expose the raw spectrum, so the spectrum is modelled from what the adapter hears: each neighbour's power inside the channel plus side lobes per the 802.11 mask. Partial overlap (e.g. channels 3 and 6) counts as worse than sharing a channel, because networks on the same channel take turns politely (CSMA) while partially overlapping ones corrupt each other. If the driver reports **airtime** (`iw survey`, busy time), it is added to the score — that also catches non-Wi-Fi interference (microwaves, cameras, Bluetooth). Whether it is available is shown in the recommendation card.
+- **Security.** Scanning needs network-admin rights, so it is done by the helper `/usr/local/sbin/molfar-wifi` via sudo. It only scans (`iw scan`, `iw survey dump`): it never connects to networks or changes anything. If `wlan0` is down, the helper brings it up for the scan and back down afterwards.
+- **If Molfar itself is connected over Wi-Fi**, the link pauses briefly during a scan (3–5 s) and ping may show a spike. Scheduled scans do not run during a speedtest.
+
+Manual check:
+
+```bash
+sudo -u molfar sudo -n /usr/local/sbin/molfar-wifi scan wlan0 | head -c 300   # {"ok": true, "scan": "BSS ...
+rfkill list                                                                     # if "Soft blocked: yes" — sudo rfkill unblock wifi
+```
+
+Settings: **Settings → Wi-Fi air** (schedule, interval, my networks, interface, history retention in days; 30 by default).
 
 ## Diagnostics
 
@@ -206,6 +243,12 @@ Everything the web UI does is available over HTTP (Basic Auth):
 | POST | `/api/netmap/devices/{id}/restore` | put a removed device back |
 | DELETE | `/api/netmap/ignored/{mac}` | allow a hidden device again |
 | POST | `/api/netmap/layout/reset` | reset manual positions |
+| GET | `/api/wifi` | Wi-Fi air: last scan, networks, channel scores, recommendations |
+| POST | `/api/wifi/scan` | scan the air now (5–10 s) |
+| GET | `/api/wifi/history?range=day\|week\|month` | channel scores over time (waterfall) and the best channel for the period |
+| GET | `/api/update` | installed version, last check, update state and log |
+| POST | `/api/update/check` | check GitHub now; optionally `{"channel":"stable"\|"main"}` |
+| POST | `/api/update/apply` | `{"sha":"<commit from the check>"}`, `"reinstall":true` — reinstall the same version |
 
 ## Tips
 
@@ -222,10 +265,12 @@ Everything the web UI does is available over HTTP (Basic Auth):
 molfar/
 ├── install.sh              install / update
 ├── requirements.txt
-├── tests/                  map rule tests: python3 -m unittest discover -s tests
+├── tests/                  map and Wi-Fi tests: python3 -m unittest discover -s tests
 ├── deploy/
 │   ├── molfar.service      systemd unit
 │   ├── molfar-wg           root helper for WireGuard profiles (via sudo)
+│   ├── molfar-wifi         root helper: Wi-Fi scanning only (via sudo)
+│   ├── molfar-update       root helper: updates from GitHub with rollback (via sudo + systemd-run)
 │   └── wg0.conf.example    WireGuard client example
 ├── molfar/
 │   ├── app.py              HTTP API
@@ -237,6 +282,8 @@ molfar/
 │   ├── monitor.py          ping loop, scheduler, alerts, network scan
 │   ├── netmap.py           network map: devices, rules, log
 │   ├── netscan.py          arp-scan / ping + ARP, vendor by MAC
+│   ├── wifi.py             Wi-Fi air: iw parsing, spectrum model, channel scores
+│   ├── updater.py          updates: version check on GitHub, runs molfar-update
 │   ├── probes.py           ping / speedtest
 │   ├── diag.py             Diagnostics: ping, traceroute, nslookup, telnet, iperf3 (client and server)
 │   ├── db.py               SQLite, default settings
@@ -245,6 +292,7 @@ molfar/
 │   └── telegram.py
 └── static/                 web UI (Chart.js bundled, no internet needed for the UI)
     ├── netmap.js, netmap.css, netmap-icons.js   the Network map tab
+    ├── wifi.js, wifi.css   the Wi-Fi air tab
     ├── diag.js, diag.css   Diagnostics tab
     └── i18n.js             UI dictionary uk/en
 ```

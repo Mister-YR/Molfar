@@ -7,11 +7,11 @@
 
 /* рекомендація */
 .wf-rec-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 16px; }
-.wf-rec-band { display: flex; flex-direction: column; gap: 6px; padding: 12px; border-radius: 10px; background: var(--panel-2); border: 1px solid var(--border); min-width: 0; }
+.wf-rec-band { display: flex; flex-direction: column; gap: 6px; padding: 12px; border-radius: var(--radius); background: var(--panel-2); border: 1px solid var(--border); min-width: 0; }
 .wf-rec-h { font-weight: 600; }
 .wf-rec-main { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .wf-rec-ch { font-size: 26px; font-weight: 700; font-variant-numeric: tabular-nums; }
-.wf-cur { font-size: 13px; padding: 6px 10px; border-radius: 8px; border: 1px solid var(--border); background: var(--panel); }
+.wf-cur { font-size: 13px; padding: 6px 10px; border-radius: 4px; border: 1px solid var(--border); background: var(--panel); }
 .wf-cur.ok { border-color: color-mix(in srgb, var(--ok) 45%, var(--border)); }
 .wf-cur.warn { border-color: color-mix(in srgb, var(--warn) 50%, var(--border)); }
 .wf-ranks { display: flex; flex-direction: column; gap: 4px; margin-top: 4px; }
@@ -78,7 +78,7 @@
 
 .wf-tip {
   position: absolute; z-index: 5; pointer-events: none; max-width: 280px;
-  background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px;
+  background: var(--panel); border: 1px solid var(--border); border-radius: 4px; padding: 8px 10px;
   box-shadow: 0 8px 24px rgba(0, 0, 0, .3); font-size: 12px;
 }
 .wf-tip .kv { grid-template-columns: auto minmax(0, 1fr); gap: 2px 10px; margin-top: 6px; }

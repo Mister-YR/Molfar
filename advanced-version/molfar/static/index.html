@@ -8,7 +8,7 @@
 <link rel="stylesheet" href="/static/netmap.css">
 <link rel="stylesheet" href="/static/diag.css">
 <link rel="stylesheet" href="/static/wifi.css">
-<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><circle cx='8' cy='8' r='6' fill='%2322c55e'/></svg>">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><circle cx='8' cy='8' r='6' fill='%237faf79'/></svg>">
 </head>
 <body>
 <header class="top">
@@ -631,6 +631,53 @@
       <label class="check"><input type="checkbox" id="pw-show"> <span data-i18n="pw_show">Показати паролі</span></label>
       <div class="actions"><button type="submit" class="btn primary" data-i18n="pw_submit">Змінити пароль</button></div>
     </form>
+
+    <div class="card" id="update-card">
+      <div class="card-head">
+        <div>
+          <h2 data-i18n="upd_title">Оновлення</h2>
+          <div class="muted small"><span data-i18n="upd_source">Джерело:</span> <a id="upd-repo" class="mono" href="#" target="_blank" rel="noopener">—</a></div>
+        </div>
+        <span class="badge" id="upd-badge">—</span>
+      </div>
+      <div class="upd-grid">
+        <div class="upd-ver">
+          <div class="muted small" data-i18n="upd_installed">Встановлено</div>
+          <div class="upd-big mono" id="upd-inst-ver">—</div>
+          <div class="muted small mono" id="upd-inst-sub">—</div>
+        </div>
+        <div class="upd-ver">
+          <div class="muted small" data-i18n="upd_latest">У репозиторії</div>
+          <div class="upd-big mono" id="upd-lat-ver">—</div>
+          <div class="muted small mono" id="upd-lat-sub">—</div>
+        </div>
+        <div class="upd-opts">
+          <label><span data-i18n="upd_channel">Канал</span>
+            <select id="upd-channel">
+              <option value="stable" data-i18n="upd_ch_stable">Стабільний (релізи й теги)</option>
+              <option value="main" data-i18n="upd_ch_main">main (кожен коміт)</option>
+            </select>
+          </label>
+          <label class="check"><input type="checkbox" id="upd-auto"> <span data-i18n="upd_auto">Перевіряти щодня</span></label>
+          <label class="check"><input type="checkbox" id="upd-notify"> <span data-i18n="upd_notify">Повідомляти в Telegram</span></label>
+        </div>
+      </div>
+      <div class="warn-box hidden" id="upd-note" role="status"></div>
+      <div class="upd-notes hidden" id="upd-notes">
+        <div class="muted small" id="upd-notes-title"></div>
+        <div id="upd-notes-body"></div>
+      </div>
+      <div class="upd-job hidden" id="upd-job">
+        <ol class="upd-steps" id="upd-steps"></ol>
+        <details id="upd-log-wrap"><summary class="small" data-i18n="upd_log">Журнал встановлення</summary><pre class="upd-log" id="upd-log"></pre></details>
+      </div>
+      <div class="actions">
+        <button type="button" class="btn" id="btn-upd-check" data-i18n="upd_check">Перевірити зараз</button>
+        <button type="button" class="btn primary hidden" id="btn-upd-apply">—</button>
+        <button type="button" class="btn small hidden" id="btn-upd-reinstall" data-i18n="upd_reinstall">Перевстановити</button>
+        <span class="muted small" id="upd-checked"></span>
+      </div>
+    </div>
   </section>
 
   <!-- ЖУРНАЛ -->
@@ -647,6 +694,7 @@
 <script src="/static/vendor/chart.umd.js"></script>
 <script src="/static/i18n.js"></script>
 <script src="/static/app.js"></script>
+<script src="/static/update.js"></script>
 <script src="/static/netmap-icons.js"></script>
 <script src="/static/netmap.js"></script>
 <script src="/static/wifi.js"></script>

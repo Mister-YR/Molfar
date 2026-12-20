@@ -67,6 +67,7 @@ function rerenderAll() {
   if (window.Diag) Diag.rerender();
   if (window.WifiAir) WifiAir.rerender();
   if (currentTab === "settings") renderExtra();
+  if (window.Updates) Updates.rerender();
   setDashEdit(dashEditing);
 }
 $("#lang-switch").addEventListener("click", async (e) => {
@@ -89,7 +90,7 @@ function showTab(name) {
   if (name === "history") loadHistory();
   clearInterval(incTimer);
   if (name === "incidents") { loadIncidents(); incTimer = setInterval(() => { if (!document.hidden) loadIncidents(); }, 30000); }
-  if (name === "settings") { loadSettings(); loadAuthInfo(); loadExtra(); }
+  if (name === "settings") { loadSettings(); loadAuthInfo(); loadExtra(); if (window.Updates) Updates.load(); }
   if (name === "events") loadEvents();
   if (name === "wg") loadWg();
   if (window.NetMap) { if (name === "netmap") NetMap.show(); else NetMap.hide(); }
@@ -629,6 +630,8 @@ function withGaps(points, bucket) {
 
 function drawChart(id, datasets, { yMin = 0, yMax, since } = {}) {
   const grid = css("--border"), text = css("--muted");
+  Chart.defaults.font.family = css("--font") || "system-ui";
+  Chart.defaults.font.size = 11;
   if (charts[id]) charts[id].destroy();
   charts[id] = new Chart(document.getElementById(id), {
     type: "line",
@@ -636,7 +639,7 @@ function drawChart(id, datasets, { yMin = 0, yMax, since } = {}) {
     options: {
       responsive: true, maintainAspectRatio: false, animation: false, parsing: false, normalized: true,
       interaction: { mode: "nearest", axis: "x", intersect: false },
-      elements: { point: { radius: 0, hitRadius: 6 }, line: { borderWidth: 2, tension: 0.2 } },
+      elements: { point: { radius: 0, hitRadius: 6 }, line: { borderWidth: 1.6, tension: 0.2 } },
       scales: {
         x: { type: "linear", min: since, max: Math.floor(Date.now() / 1000), grid: { color: grid }, ticks: { color: text, autoSkip: false, callback: xTickFormat },
           afterBuildTicks: (axis) => { axis.ticks = niceTicks(axis.min, axis.max).map((value) => ({ value })); } },
@@ -657,7 +660,7 @@ async function loadHistory() {
   try {
     [ping, speed] = await Promise.all([api(`/api/history/ping?range=${range}`), api(`/api/history/speed?range=${range}`)]);
   } catch (e) { toast(e.message, true); return; }
-  const colors = [css("--c1"), css("--c2"), css("--c3"), "#10b981", "#f472b6", "#94a3b8"];
+  const colors = [css("--c1"), css("--c2"), css("--c3"), "#7faf8f", "#c98ba6", "#8d96a3"];
   // на графіках — три основні адреси і ті хости, які позначено в таблиці підсумку
   // основні адреси і хости «На Огляді» — завжди на графіку
   const main = [...((status && status.ping.targets) || []).filter(Boolean),
